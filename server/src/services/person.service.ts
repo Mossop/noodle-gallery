@@ -42,6 +42,7 @@ import {
 import { FaceIdentityMaintenanceService } from 'src/gallery/services/face-identity-maintenance.service.js';
 import { requireThumbnailAccess } from 'src/gallery/services/gallery-people.service.js';
 import { requireAssetEditAccess } from 'src/gallery/utils/access-grants.js';
+import { FaceBoxUpdate, unionMetadataFaceBox } from 'src/gallery/utils/face-box-union.js';
 import { withOwnedPersonAssetCounts } from 'src/gallery/utils/owned-person-asset-counts.js';
 import { crossOwnerMergeAuthorizer, resolveMinimumFaceCount } from 'src/gallery/utils/people-config.js';
 import { updatePersonWithType } from 'src/gallery/utils/person-type.js';
@@ -603,6 +604,7 @@ export class PersonService extends BaseService {
     const facesToAdd: (Insertable<AssetFaceTable> & { id: string })[] = [];
     const embeddings: FaceSearchTable[] = [];
     const mlFaceIds = new Set<string>();
+    const boxUpdates: FaceBoxUpdate[] = [];
 
     for (const face of asset.faces) {
       // Pet faces carry the same machine-learning sourceType as human faces, so without the isPet
@@ -633,6 +635,10 @@ export class PersonService extends BaseService {
 
       if (match && !mlFaceIds.delete(match.id)) {
         embeddings.push({ faceId: match.id, embedding });
+        const widened = unionMetadataFaceBox(match, boundingBox, imageWidth, imageHeight);
+        if (widened) {
+          boxUpdates.push(widened);
+        }
       } else if (!match) {
         const faceId = this.cryptoRepository.randomUUID();
         facesToAdd.push({ ...box, id: faceId, assetId: asset.id });
@@ -644,6 +650,7 @@ export class PersonService extends BaseService {
     if (facesToAdd.length > 0 || faceIdsToRemove.length > 0 || embeddings.length > 0) {
       await this.personRepository.refreshFaces(facesToAdd, faceIdsToRemove, embeddings);
     }
+    await this.galleryPersonRepository.updateFaceBoxes(boxUpdates);
 
     if (faceIdsToRemove.length > 0) {
       await this.faceIdentityRepository.unlinkFaces(faceIdsToRemove);

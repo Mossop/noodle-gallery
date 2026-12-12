@@ -4,6 +4,7 @@ import { jsonObjectFrom } from 'kysely/helpers/postgres';
 import { InjectKysely } from 'nestjs-kysely';
 import { DummyValue, GenerateSql } from 'src/decorators.js';
 import { AssetFileType, AssetVisibility, SourceType } from 'src/enum.js';
+import type { FaceBoxUpdate } from 'src/gallery/utils/face-box-union.js';
 import { identityFavorite, reconcileIdentityFavorites } from 'src/gallery/utils/identity-favorite.js';
 import {
   clearOrphanPersonIdentity,
@@ -392,6 +393,19 @@ export class GalleryPersonRepository {
     }
 
     await query.execute();
+  }
+
+  /** Writes the boxes face detection widened (src/gallery/utils/face-box-union.ts). */
+  async updateFaceBoxes(updates: FaceBoxUpdate[]): Promise<void> {
+    if (updates.length === 0) {
+      return;
+    }
+
+    await this.db.transaction().execute(async (trx) => {
+      for (const { id, ...box } of updates) {
+        await trx.updateTable('asset_face').set(box).where('asset_face.id', '=', id).execute();
+      }
+    });
   }
 
   // Admin face-thumbnail read: no person join, and INCLUDES tombstoned faces (the "not a face"
