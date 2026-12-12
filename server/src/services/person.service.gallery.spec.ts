@@ -1,10 +1,10 @@
-import { JobStatus } from 'src/enum.js';
+import { AssetFileType, JobStatus, SourceType } from 'src/enum.js';
 import { PersonService } from 'src/services/person.service.js';
 import { AssetFaceFactory } from 'test/factories/asset-face.factory.js';
 import { AssetFactory } from 'test/factories/asset.factory.js';
 import { PersonGroupFactory } from 'test/factories/person-group.factory.js';
 import { PersonFactory } from 'test/factories/person.factory.js';
-import { getForFaceSearch, getForFacialRecognitionJob } from 'test/mappers.js';
+import { getForDetectedFaces, getForFaceSearch, getForFacialRecognitionJob } from 'test/mappers.js';
 import { ServiceMocks, newTestService } from 'test/utils.js';
 
 // Gallery hooks in PersonService, tested beside upstream's person.service.spec.ts.
@@ -54,6 +54,51 @@ describe(PersonService.name, () => {
 
     return sut.handleRecognizeFaces({ id: face.id, deferred: true });
   };
+
+  /** Detects one face matching a stored `sourceType` face over a half-size preview. */
+  const detect = async (sourceType: SourceType) => {
+    const face = AssetFaceFactory.create({
+      sourceType,
+      imageWidth: 1000,
+      imageHeight: 800,
+      boundingBoxX1: 200,
+      boundingBoxY1: 160,
+      boundingBoxX2: 500,
+      boundingBoxY2: 400,
+    });
+    const asset = AssetFactory.from({ id: face.assetId })
+      .face(face)
+      .file({ type: AssetFileType.Preview, path: '/preview.jpg' })
+      .exif()
+      .build();
+    mocks.assetJob.getForDetectFacesJob.mockResolvedValue(getForDetectedFaces(asset));
+    // half-size preview: (180, 180)-(520, 380) in the original, IoU 0.6 with the stored box
+    mocks.machineLearning.detectFaces.mockResolvedValue({
+      imageWidth: 500,
+      imageHeight: 400,
+      faces: [{ boundingBox: { x1: 90, y1: 90, x2: 260, y2: 190 }, embedding: '[1, 2, 3, 4]', score: 0.99 }],
+    });
+
+    await expect(sut.handleDetectFaces({ id: asset.id })).resolves.toBe(JobStatus.Success);
+    expect(mocks.person.refreshFaces).toHaveBeenCalledWith([], [], [{ faceId: face.id, embedding: '[1, 2, 3, 4]' }]);
+    return face;
+  };
+
+  describe('handleDetectFaces', () => {
+    it('widens a matched metadata face to cover the detected box', async () => {
+      const face = await detect(SourceType.Exif);
+
+      expect(mocks.galleryPerson.updateFaceBoxes).toHaveBeenCalledWith([
+        { id: face.id, boundingBoxX1: 180, boundingBoxY1: 160, boundingBoxX2: 520, boundingBoxY2: 400 },
+      ]);
+    });
+
+    it('keeps the box of a matched manual face', async () => {
+      await detect(SourceType.Manual);
+
+      expect(mocks.galleryPerson.updateFaceBoxes).toHaveBeenCalledWith([]);
+    });
+  });
 
   describe('handleRecognizeFaces', () => {
     it('leaves the other faces of the same video out of both recognition searches (issue 1306)', async () => {
