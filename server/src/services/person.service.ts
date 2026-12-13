@@ -42,7 +42,7 @@ import {
 import { FaceIdentityMaintenanceService } from 'src/gallery/services/face-identity-maintenance.service.js';
 import { requireThumbnailAccess } from 'src/gallery/services/gallery-people.service.js';
 import { requireAssetEditAccess } from 'src/gallery/utils/access-grants.js';
-import { FaceBoxUpdate, unionMetadataFaceBox } from 'src/gallery/utils/face-box-union.js';
+import { FaceBoxUpdate, matchMetadataFaces, unionMetadataFaceBox } from 'src/gallery/utils/face-box-union.js';
 import { withOwnedPersonAssetCounts } from 'src/gallery/utils/owned-person-asset-counts.js';
 import { crossOwnerMergeAuthorizer, resolveMinimumFaceCount } from 'src/gallery/utils/people-config.js';
 import { updatePersonWithType } from 'src/gallery/utils/person-type.js';
@@ -614,8 +614,8 @@ export class PersonService extends BaseService {
       }
     }
 
-    for (const { boundingBox, embedding } of faces) {
-      const box = inverseTransformFaceBoundingBox(
+    const boxes = faces.map(({ boundingBox }) =>
+      inverseTransformFaceBoundingBox(
         {
           boundingBoxX1: boundingBox.x1,
           boundingBoxY1: boundingBox.y1,
@@ -626,16 +626,41 @@ export class PersonService extends BaseService {
         },
         edits,
         { editedDimensions, originalDimensions },
-      );
+      ),
+    );
+    // boxes are in the original's dimensions when the preview is edited, so match them as fractions of the image
+    const metadataMatches = matchMetadataFaces(
+      asset.faces,
+      boxes.map((box) => ({
+        x1: box.boundingBoxX1 / box.imageWidth,
+        y1: box.boundingBoxY1 / box.imageHeight,
+        x2: box.boundingBoxX2 / box.imageWidth,
+        y2: box.boundingBoxY2 / box.imageHeight,
+      })),
+      1,
+      1,
+    );
+    for (const [index, { embedding }] of faces.entries()) {
+      const box = boxes[index];
       // A detected human box must never resolve to a pet face: the match either consumes it or,
       // once consumed, receives a human face_search embedding written over the pet (F4).
-      const matches = asset.faces.filter((face) => !face.isPet && this.iou(face, box) > 0.5);
+      const matches = asset.faces.filter(
+        (face) => !face.isPet && face.sourceType !== SourceType.Exif && this.iou(face, box) > 0.5,
+      );
       // prefer metadata faces over machine learning duplicates
-      const match = matches.find((face) => face.sourceType !== SourceType.MachineLearning) ?? matches[0];
+      const match =
+        metadataMatches.get(index) ??
+        matches.find((face) => face.sourceType !== SourceType.MachineLearning) ??
+        matches[0];
 
       if (match && !mlFaceIds.delete(match.id)) {
         embeddings.push({ faceId: match.id, embedding });
-        const widened = unionMetadataFaceBox(match, boundingBox, imageWidth, imageHeight);
+        const widened = unionMetadataFaceBox(
+          match,
+          { x1: box.boundingBoxX1, y1: box.boundingBoxY1, x2: box.boundingBoxX2, y2: box.boundingBoxY2 },
+          box.imageWidth,
+          box.imageHeight,
+        );
         if (widened) {
           boxUpdates.push(widened);
         }

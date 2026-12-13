@@ -1,5 +1,5 @@
 import { SourceType } from 'src/enum.js';
-import { unionMetadataFaceBox } from 'src/gallery/utils/face-box-union.js';
+import { matchMetadataFaces, overlapOfSmaller, unionMetadataFaceBox } from 'src/gallery/utils/face-box-union.js';
 
 const face = (overrides: Partial<Parameters<typeof unionMetadataFaceBox>[0]> = {}) => ({
   id: 'face-1',
@@ -52,5 +52,58 @@ describe(unionMetadataFaceBox.name, () => {
 
   it.each([SourceType.MachineLearning, SourceType.Manual])('leaves %s faces alone', (sourceType) => {
     expect(unionMetadataFaceBox(face({ sourceType }), { x1: 0, y1: 0, x2: 500, y2: 400 }, 500, 400)).toBeUndefined();
+  });
+});
+
+describe(overlapOfSmaller.name, () => {
+  it('is 1 when the detected box lies inside a larger metadata box', () => {
+    // (220, 200)-(480, 360) in the original
+    expect(overlapOfSmaller(face(), { x1: 110, y1: 100, x2: 240, y2: 180 }, 500, 400)).toBe(1);
+  });
+
+  it('measures against the metadata box when it is the smaller one', () => {
+    // the metadata box (200, 160)-(500, 400) has its left half inside (0, 0)-(350, 800) in the original
+    expect(overlapOfSmaller(face(), { x1: 0, y1: 0, x2: 175, y2: 400 }, 500, 400)).toBeCloseTo(0.5);
+  });
+
+  it('is 0 for boxes that do not touch', () => {
+    expect(overlapOfSmaller(face(), { x1: 300, y1: 300, x2: 400, y2: 400 }, 500, 400)).toBe(0);
+  });
+});
+
+describe(matchMetadataFaces.name, () => {
+  // Chloë in 260627-115003.jpg: a square metadata region and a taller detection (intersection over union 0.44)
+  const chloe = face({
+    imageWidth: 4929,
+    imageHeight: 3286,
+    boundingBoxX1: 2112,
+    boundingBoxY1: 841,
+    boundingBoxX2: 2451,
+    boundingBoxY2: 1182,
+  });
+  const detected = { x1: 947, y1: 345, x2: 1106, y2: 597 };
+
+  it('matches a detection to the metadata face it mostly covers', () => {
+    expect(matchMetadataFaces([chloe], [detected], 2160, 1440)).toEqual(new Map([[0, chloe]]));
+  });
+
+  it('gives a metadata face to its best detection only', () => {
+    const inside = { x1: 960, y1: 380, x2: 1090, y2: 500 };
+    const matched = matchMetadataFaces([chloe], [detected, inside], 2160, 1440);
+
+    expect(matched).toEqual(new Map([[1, chloe]]));
+  });
+
+  it('matches detections below half overlap to nothing', () => {
+    // like 231225-100353.jpg: a small detection well away from the region
+    expect(matchMetadataFaces([chloe], [{ x1: 1940, y1: 148, x2: 2017, y2: 246 }], 2160, 1440).size).toBe(0);
+  });
+
+  it.each([SourceType.MachineLearning, SourceType.Manual])('ignores %s faces', (sourceType) => {
+    expect(matchMetadataFaces([{ ...chloe, sourceType }], [detected], 2160, 1440).size).toBe(0);
+  });
+
+  it('ignores pet faces', () => {
+    expect(matchMetadataFaces([{ ...chloe, isPet: true }], [detected], 2160, 1440).size).toBe(0);
   });
 });
