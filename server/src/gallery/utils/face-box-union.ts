@@ -1,3 +1,4 @@
+import type { SqlBool } from 'kysely';
 import { SourceType } from 'src/enum.js';
 import type { BoundingBox } from 'src/repositories/machine-learning.repository.js';
 
@@ -17,6 +18,71 @@ export type FaceBoxUpdate = {
   boundingBoxY1: number;
   boundingBoxX2: number;
   boundingBoxY2: number;
+};
+
+/** A detected face matches a metadata face when at least this much of the smaller of the two boxes lies in both. */
+const METADATA_MATCH_OVERLAP = 0.5;
+
+const normalized = (face: StoredFaceBox) => ({
+  x1: face.boundingBoxX1 / face.imageWidth,
+  y1: face.boundingBoxY1 / face.imageHeight,
+  x2: face.boundingBoxX2 / face.imageWidth,
+  y2: face.boundingBoxY2 / face.imageHeight,
+});
+
+/**
+How much of the smaller of a stored face and a detected box lies inside the other, after scaling both to the image.
+Metadata regions are drawn by people and tools that frame a face differently from the detector, often a looser box
+around the whole head or a tight square over the features, so one box usually sits inside the other while their
+intersection over union stays below 0.5.
+*/
+export const overlapOfSmaller = (
+  face: StoredFaceBox,
+  box: BoundingBox,
+  imageWidth: number,
+  imageHeight: number,
+): number => {
+  const a = normalized(face);
+  const b = { x1: box.x1 / imageWidth, y1: box.y1 / imageHeight, x2: box.x2 / imageWidth, y2: box.y2 / imageHeight };
+  const intersection =
+    Math.max(0, Math.min(a.x2, b.x2) - Math.max(a.x1, b.x1)) * Math.max(0, Math.min(a.y2, b.y2) - Math.max(a.y1, b.y1));
+  const smaller = Math.min((a.x2 - a.x1) * (a.y2 - a.y1), (b.x2 - b.x1) * (b.y2 - b.y1));
+  return smaller > 0 ? intersection / smaller : 0;
+};
+
+/**
+Pairs detected boxes with the metadata (EXIF or sidecar) faces they show, by `overlapOfSmaller`, best overlap first, so
+each face and each detection is used once. Returns the matched face for each detection's index.
+*/
+export const matchMetadataFaces = <T extends StoredFaceBox & { id: string; isPet?: SqlBool }>(
+  faces: T[],
+  boxes: BoundingBox[],
+  imageWidth: number,
+  imageHeight: number,
+): Map<number, T> => {
+  const candidates: { face: T; index: number; overlap: number }[] = [];
+  for (const face of faces) {
+    if (face.sourceType !== SourceType.Exif || face.isPet) {
+      continue;
+    }
+    for (const [index, box] of boxes.entries()) {
+      const overlap = overlapOfSmaller(face, box, imageWidth, imageHeight);
+      if (overlap >= METADATA_MATCH_OVERLAP) {
+        candidates.push({ face, index, overlap });
+      }
+    }
+  }
+
+  const matched = new Map<number, T>();
+  const used = new Set<string>();
+  for (const { face, index } of candidates.sort((a, b) => b.overlap - a.overlap)) {
+    if (matched.has(index) || used.has(face.id)) {
+      continue;
+    }
+    matched.set(index, face);
+    used.add(face.id);
+  }
+  return matched;
 };
 
 /**

@@ -42,7 +42,7 @@ import {
 import { FaceIdentityMaintenanceService } from 'src/gallery/services/face-identity-maintenance.service.js';
 import { requireThumbnailAccess } from 'src/gallery/services/gallery-people.service.js';
 import { requireAssetEditAccess } from 'src/gallery/utils/access-grants.js';
-import { FaceBoxUpdate, unionMetadataFaceBox } from 'src/gallery/utils/face-box-union.js';
+import { FaceBoxUpdate, matchMetadataFaces, unionMetadataFaceBox } from 'src/gallery/utils/face-box-union.js';
 import { crossOwnerMergeAuthorizer, resolveMinimumFaceCount } from 'src/gallery/utils/people-config.js';
 import { updatePersonWithType } from 'src/gallery/utils/person-type.js';
 import { BoundingBox } from 'src/repositories/machine-learning.repository.js';
@@ -561,14 +561,26 @@ export class PersonService extends BaseService {
       }
     }
 
-    for (const { boundingBox, embedding } of faces) {
+    const metadataMatches = matchMetadataFaces(
+      asset.faces,
+      faces.map((face) => face.boundingBox),
+      imageWidth,
+      imageHeight,
+    );
+    for (const [index, { boundingBox, embedding }] of faces.entries()) {
       // A detected human box must never resolve to a pet face: the match either consumes it or,
       // once consumed, receives a human face_search embedding written over the pet (F4).
       const matches = asset.faces.filter(
-        (face) => !face.isPet && this.iou(face, boundingBox, imageWidth, imageHeight) > 0.5,
+        (face) =>
+          !face.isPet &&
+          face.sourceType !== SourceType.Exif &&
+          this.iou(face, boundingBox, imageWidth, imageHeight) > 0.5,
       );
       // prefer metadata faces over machine learning duplicates
-      const match = matches.find((face) => face.sourceType !== SourceType.MachineLearning) ?? matches[0];
+      const match =
+        metadataMatches.get(index) ??
+        matches.find((face) => face.sourceType !== SourceType.MachineLearning) ??
+        matches[0];
 
       if (match && !mlFaceIds.delete(match.id)) {
         embeddings.push({ faceId: match.id, embedding });

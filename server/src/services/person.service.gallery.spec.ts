@@ -7,6 +7,20 @@ import { PersonFactory } from 'test/factories/person.factory.js';
 import { getForDetectedFaces, getForFaceSearch, getForFacialRecognitionJob } from 'test/mappers.js';
 import { ServiceMocks, newTestService } from 'test/utils.js';
 
+// Chloë in 260627-115003.jpg: a square EXIF region over a 2160x1440 preview's taller detection. Their
+// intersection over union is 0.44, but 86% of the EXIF region lies in the detection.
+const exifFace = () =>
+  AssetFaceFactory.create({
+    sourceType: SourceType.Exif,
+    imageWidth: 4929,
+    imageHeight: 3286,
+    boundingBoxX1: 2112,
+    boundingBoxY1: 841,
+    boundingBoxX2: 2451,
+    boundingBoxY2: 1182,
+  });
+const detected = { x1: 947, y1: 345, x2: 1106, y2: 597 };
+
 // Gallery hooks in PersonService, tested beside upstream's person.service.spec.ts.
 describe(PersonService.name, () => {
   let sut: PersonService;
@@ -84,6 +98,26 @@ describe(PersonService.name, () => {
     return face;
   };
 
+  /** Detects `boxes` on a 2160x1440 preview of the asset holding `faces`. */
+  const detectBoxes = async (
+    faces: ReturnType<typeof AssetFaceFactory.create>[],
+    boxes: { x1: number; y1: number; x2: number; y2: number }[],
+  ) => {
+    const builder = AssetFactory.from({ id: faces[0].assetId });
+    for (const face of faces) {
+      builder.face(face);
+    }
+    const asset = builder.file({ type: AssetFileType.Preview, path: '/preview.jpg' }).exif().build();
+    mocks.assetJob.getForDetectFacesJob.mockResolvedValue(getForDetectedFaces(asset));
+    mocks.machineLearning.detectFaces.mockResolvedValue({
+      imageWidth: 2160,
+      imageHeight: 1440,
+      faces: boxes.map((boundingBox, i) => ({ boundingBox, embedding: `[${i}]`, score: 0.99 })),
+    });
+
+    await expect(sut.handleDetectFaces({ id: asset.id })).resolves.toBe(JobStatus.Success);
+  };
+
   describe('handleDetectFaces', () => {
     it('widens a matched metadata face to cover the detected box', async () => {
       const face = await detect(SourceType.Exif);
@@ -97,6 +131,62 @@ describe(PersonService.name, () => {
       await detect(SourceType.Manual);
 
       expect(mocks.galleryPerson.updateFaceBoxes).toHaveBeenCalledWith([]);
+    });
+
+    describe('a metadata face drawn differently from the detection', () => {
+      it('is matched and widened instead of gaining a separate detected face', async () => {
+        const face = exifFace();
+        await detectBoxes([face], [detected]);
+
+        expect(mocks.person.refreshFaces).toHaveBeenCalledWith([], [], [{ faceId: face.id, embedding: '[0]' }]);
+        expect(mocks.crypto.randomUUID).not.toHaveBeenCalled();
+        expect(mocks.galleryPerson.updateFaceBoxes).toHaveBeenCalledWith([
+          { id: face.id, boundingBoxX1: 2112, boundingBoxY1: 787, boundingBoxX2: 2524, boundingBoxY2: 1363 },
+        ]);
+      });
+
+      it('replaces the detected face an earlier run kept beside it', async () => {
+        const face = exifFace();
+        const stale = AssetFaceFactory.create({
+          assetId: face.assetId,
+          sourceType: SourceType.MachineLearning,
+          imageWidth: 2160,
+          imageHeight: 1440,
+          boundingBoxX1: detected.x1,
+          boundingBoxY1: detected.y1,
+          boundingBoxX2: detected.x2,
+          boundingBoxY2: detected.y2,
+        });
+        await detectBoxes([face, stale], [detected]);
+
+        expect(mocks.person.refreshFaces).toHaveBeenCalledWith([], [stale.id], [{ faceId: face.id, embedding: '[0]' }]);
+        expect(mocks.faceIdentity.unlinkFaces).toHaveBeenCalledWith([stale.id]);
+      });
+
+      it('goes to the detection that overlaps it best, and the other detection becomes a new face', async () => {
+        const face = exifFace();
+        // lies wholly inside the EXIF region, so overlaps it better than `detected` does
+        const inside = { x1: 960, y1: 380, x2: 1090, y2: 500 };
+        mocks.crypto.randomUUID.mockReturnValue('new-face');
+        await detectBoxes([face], [detected, inside]);
+
+        expect(mocks.person.refreshFaces).toHaveBeenCalledWith(
+          [
+            expect.objectContaining({
+              id: 'new-face',
+              boundingBoxX1: detected.x1,
+              boundingBoxY1: detected.y1,
+              boundingBoxX2: detected.x2,
+              boundingBoxY2: detected.y2,
+            }),
+          ],
+          [],
+          [
+            { faceId: 'new-face', embedding: '[0]' },
+            { faceId: face.id, embedding: '[1]' },
+          ],
+        );
+      });
     });
   });
 
